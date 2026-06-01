@@ -887,9 +887,39 @@ void VulkanDriver::importTextureR(Handle<HwTexture> th, intptr_t id,
         SamplerType target, uint8_t levels,
         TextureFormat format, uint8_t samples, uint32_t w, uint32_t h, uint32_t depth,
         TextureUsage usage, utils::ImmutableCString&& tag) {
-    // not supported in this backend
-    assert_invariant(false && "Not supported in Vulkan backend");
+    // ── CopyCatOS patch (Blizzard.show) ─────────────────────────────────────
+    // Upstream Filament leaves Texture::import() unimplemented on the Vulkan
+    // backend (it just assert(false)'d). CopyCatOS needs it for direct-scanout:
+    // the render-smoke test creates an optimal-tiled VkImage with usage
+    // COLOR_ATTACHMENT|TRANSFER_SRC, imports it here as a Filament Texture +
+    // RenderTarget COLOR0, renders the scene into it, then vkCmdCopyImage's the
+    // result into a LINEAR DRM-modifier DMA-BUF that wlroots can hand straight
+    // to a KMS primary plane (no compositing). See tasks/slice-render-smoke-
+    // dmabuf-v3-scanout.md, chunk 7B.
+    //
+    // `id` carries the externally-created VkImage handle. We route through the
+    // "internally created texture (e.g. from a swap chain)" constructor, which
+    // is built for exactly this — wrapping a VkImage that Filament did not
+    // allocate. We pass memory == VK_NULL_HANDLE so VulkanTextureState's
+    // destructor never frees the image (it only frees when memory is non-null);
+    // ownership of the VkImage + its VkDeviceMemory stays with the caller.
+    //
+    // No layout transition is issued here. A freshly created VkImage starts in
+    // VK_IMAGE_LAYOUT_UNDEFINED, and VulkanTexture tracks an imported image with
+    // an empty subresource-layout map (i.e. UNDEFINED), so tracking and reality
+    // agree. Filament's render pass transitions UNDEFINED -> COLOR_ATTACHMENT
+    // via the attachment's clear loadOp on first use — so the imported image
+    // MUST be driven by a clearing render target each frame.
+    VkImage const image = (VkImage) (uintptr_t) id;
+    VkFormat const vkFormat = fvkutils::getVkFormat(format);
+    auto texture = resource_ptr<VulkanTexture>::make(&mResourceManager, th,
+            mContext, mPlatform->getDevice(), mAllocator, &mResourceManager, &mCommands,
+            image, /*memory=*/ VK_NULL_HANDLE, vkFormat, /*conversion=*/ VK_NULL_HANDLE,
+            /*stagingMemory=*/ VK_NULL_HANDLE, /*stagingBuffer=*/ VK_NULL_HANDLE,
+            Platform::ExternalImageHandle(), samples, w, h, depth, usage, mStagePool);
+    texture.inc();
     mResourceManager.associateHandle(th.getId(), std::move(tag));
+    // ── end CopyCatOS patch ─────────────────────────────────────────────────
 }
 
 void VulkanDriver::importTextureAsyncR(Handle<HwTexture> th, intptr_t id,
